@@ -1,9 +1,40 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/vida-larp/vida-logo.png">
+    <img src="docs/vida-larp/vida-logo-on-dark.png" alt="VIda" width="360">
+  </picture>
+</p>
+
 # VIda LARP
 
-larp-amd with the VIda build's picture and pacing: no vignette, true ultrawide, even frame
-generation, and two tiers of settings (Default = the console's, Max = more ray tracing). The
-package's `Play-Default.cmd`, `Play-Max.cmd` and their `-NoFG` twins start it. What changed:
-[CHANGELOG.md](CHANGELOG.md). The original README follows.
+larp-amd with the VIda build's picture and pacing: no vignette, true ultrawide (3440x1440,
+2560x1080), even FSR frame generation, and two tiers of settings. **Download:
+[the latest release](../../releases/latest)**, unpack it, run `configure.cmd` once, then start a
+`Play-*.cmd`.
+
+## Which one to play
+
+**Recommended: Default** (`Play-Default.cmd`): the console's own settings. Use it on a PC like the
+one this was tested on (Intel Core i5-13500, AMD Radeon RX 9070, 32 GB DDR5-6000) or a slower one.
+
+**Max** (`Play-Max.cmd`): more ray tracing than the console (reflections, mirrors, BVH and
+ray-traced sun shadows ultra, global illumination high, render size 0.86 of the output). It looks a
+lot better, but runs **about 6 fps (about 20%) slower** than Default. Pick it if your PC is faster
+than the one above: above all a faster CPU (the game is held back by the CPU on that PC, not the
+graphics card), and a graphics card at least as fast, since Max also gives the card more work.
+
+Both have a `-NoFG` twin (`Play-Default-NoFG.cmd`, `Play-Max-NoFG.cmd`) with frame generation off.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/vida-larp/fps-default-vs-max-dark.svg">
+  <img src="docs/vida-larp/fps-default-vs-max-light.svg" alt="Game frames per second on an RX 9070 and i5-13500 at 3440x1440: lighter streets Default 33.4, Max 26.4; average Default 28.6, Max 22.4; busy city Default 26.6, Max 21.4; whole drive Default 29.3, Max 22.4." width="760">
+</picture>
+
+Measured on the PC above while driving, in 5-second stretches grouped by how busy the scene is
+(draws a frame), so both tiers are compared on similar streets. These are the game's own frames;
+frame generation shows about twice as many.
+
+What changed from larp-amd: [CHANGELOG.md](CHANGELOG.md). The original README follows.
 
 # larp (Community Enhanced Fork)
 
