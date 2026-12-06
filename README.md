@@ -8,26 +8,25 @@
 # VIda LARP
 
 larp-amd with the VIda build's picture and pacing: no vignette, true ultrawide (3440x1440,
-2560x1080), even FSR frame generation, and two tiers of settings. **Download:
+2560x1080), even FSR frame generation, and two presets: LARP default and VIda recommended. **Download:
 [the latest release](../../releases/latest)**, unpack it, run `configure.cmd` once, then start a
 `Play-*.cmd`.
 
 ## Which one to play
 
-**Recommended: Default** (`Play-Default.cmd`): the console's own settings. Use it on a PC like the
-one this was tested on (Intel Core i5-13500, AMD Radeon RX 9070, 32 GB DDR5-6000) or a slower one.
+**LARP default** (`Play-Default.cmd`): for a PC like the one this was tested on (Intel Core i5-13500, AMD Radeon RX 9070, 32 GB DDR5-6000) or a slower one. Use it if you are not sure.
 
-**Max** (`Play-Max.cmd`): more ray tracing than the console (reflections, mirrors, BVH and
+**VIda recommended** (`Play-Max.cmd`): VIda's settings (reflections, mirrors, BVH and
 ray-traced sun shadows ultra, global illumination high, render size 0.86 of the output). It looks a
-lot better, but runs **about 6 fps (about 20%) slower** than Default. Pick it if your PC is faster
+lot better, but runs **about 6 fps (about 20%) slower** than LARP default. Pick it if your PC is faster
 than the one above: above all a faster CPU (the game is held back by the CPU on that PC, not the
-graphics card), and a graphics card at least as fast, since Max also gives the card more work.
+graphics card), and a graphics card at least as fast, since VIda recommended also gives the card more work.
 
 Both have a `-NoFG` twin (`Play-Default-NoFG.cmd`, `Play-Max-NoFG.cmd`) with frame generation off.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/vida-larp/fps-default-vs-max-dark.svg">
-  <img src="docs/vida-larp/fps-default-vs-max-light.svg" alt="Game frames per second on an RX 9070 and i5-13500 at 3440x1440: lighter streets Default 33.4, Max 26.4; average Default 28.6, Max 22.4; busy city Default 26.6, Max 21.4; whole drive Default 29.3, Max 22.4." width="760">
+  <img src="docs/vida-larp/fps-default-vs-max-light.svg" alt="Game frames per second on an RX 9070 and i5-13500 at 3440x1440: lighter streets LARP default 33.4, VIda recommended 26.4; average 28.6 and 22.4; busy city 26.6 and 21.4; whole drive 29.3 and 22.4." width="760">
 </picture>
 
 Measured on the PC above while driving, in 5-second stretches grouped by how busy the scene is
