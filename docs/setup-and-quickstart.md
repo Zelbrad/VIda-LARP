@@ -26,13 +26,14 @@ Larp\
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
-├── mfg\                  (optional — drop MFGUnlocker winmm.dll here)
+├── mfg\                  (optional — drop MFGUnlocker winmm.dll here; it also needs bin\streamline\)
 └── bin\
     ├── larp.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1
     ├── SDL3.dll
     ├── dlss\
     ├── fsr\
+    ├── streamline\       (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFGUnlocker)
     └── shader-replace\
 ```
 
@@ -77,6 +78,8 @@ If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+>
+> **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
 On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:

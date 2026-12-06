@@ -38,7 +38,7 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]).
+/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -76,7 +76,14 @@ pub(crate) extern "system" fn set_interval(
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|ms| (4.0..=100.0).contains(ms))
         .map_or(asked, |ms| Duration::from_secs_f64(ms / 1e3));
-    tracing::info!(?asked, ?interval, "frame interval: asked by the title, and ours");
+    // The title still requests a 60 Hz device clock with a higher setting.
+    // Preserve requests for longer intervals, such as a 30 Hz sequence.
+    let selected = std::env::var("LARP_FRAME_RATE")
+        .ok()
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .filter(|rate| (61..=1000).contains(rate) && interval <= SIXTIETH)
+        .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate));
+    tracing::info!(?asked, ?interval, ?selected, "frame interval: asked by the title, ours, and selected");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -85,7 +92,7 @@ pub(crate) extern "system" fn set_interval(
         .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
-        interval,
+        interval: selected,
         first,
     });
     S_OK

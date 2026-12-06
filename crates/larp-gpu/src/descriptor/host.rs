@@ -16,88 +16,41 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-/// How many locks [`Made`] spreads the slots over.
 const MADE_STRIPES: usize = 64;
 
-/// [`HostHeap::made`]: the key of the record each slot was last made from,
-/// each slot under one of [`MADE_STRIPES`] locks, picked by its index. A
-/// making, and every other look at a slot's key, holds its slot's lock from
-/// the read of the record to the end of its judgement, as it held the one
-/// lock over all of them before: what is one step to the makings of a slot
-/// stays one, and makings of slots under other locks no longer wait for each
-/// other (eight recording threads waited 5 ms a frame on the one lock, profile
-/// of 2026-12-06).
-struct Made {
-    stripes: Box<[Mutex<()>]>,
-    keys: Box<[std::cell::UnsafeCell<u64>]>,
-}
+#[repr(align(64))]
+struct MadeStripe(Mutex<()>);
 
-// SAFETY: a key is read and written only through a [`MadeGuard`] of its
-// slot's stripe ([`MadeGuard::slot`] checks), which holds that stripe's lock.
-unsafe impl Sync for Made {}
+/// Compact tag for the null descriptor kind currently resident in a title slot
+/// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
+/// SRV, `3` = null typed buffer UAV, `4` = default null 2D SRV, `5` = null
+/// raw buffer UAV).
+const NULL_KIND_OTHER: u8 = 0;
+const NULL_KIND_CBV: u8 = 1;
+const NULL_KIND_BUF_SRV: u8 = 2;
+const NULL_KIND_BUF_UAV: u8 = 3;
+const NULL_KIND_DEFAULT_SRV: u8 = 4;
+const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 
-/// A slot's stripe of [`Made`], locked.
-struct MadeGuard<'a> {
-    made: &'a Made,
-    stripe: usize,
-    _lock: std::sync::MutexGuard<'a, ()>,
-}
-
-impl Made {
-    fn new(count: usize) -> Made {
-        Made {
-            stripes: (0..MADE_STRIPES).map(|_| Mutex::new(())).collect(),
-            keys: (0..count).map(|_| std::cell::UnsafeCell::new(0)).collect(),
-        }
-    }
-
-    /// The lock of slot `index`'s stripe.
-    fn lock(&self, index: u32) -> MadeGuard<'_> {
-        let stripe = index as usize % MADE_STRIPES;
-        let lock = self.stripes[stripe].lock().unwrap_or_else(|e| e.into_inner());
-        MadeGuard { made: self, stripe, _lock: lock }
-    }
-
-    /// The lock of slot `index`'s stripe if no other thread holds it.
-    fn try_lock(&self, index: u32) -> Option<MadeGuard<'_>> {
-        let stripe = index as usize % MADE_STRIPES;
-        let lock = match self.stripes[stripe].try_lock() {
-            Ok(lock) => lock,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        Some(MadeGuard { made: self, stripe, _lock: lock })
+fn null_kind_for(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Constant(..) => NULL_KIND_CBV,
+        View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
+        View::Placed(true, resource, _) if resource[0] == 1 => null_kind_buf_uav(view),
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
+        _ => NULL_KIND_OTHER,
     }
 }
 
-impl MadeGuard<'_> {
-    /// Slot `i`'s key, which must be of this stripe; `None` past the slots.
-    fn slot(&self, i: usize) -> Option<*mut u64> {
-        assert_eq!(i % MADE_STRIPES, self.stripe, "a slot's key looked at under another slot's lock");
-        self.made.keys.get(i).map(std::cell::UnsafeCell::get)
-    }
-
-    fn get(&self, i: usize) -> Option<&u64> {
-        // SAFETY: this stripe's lock is held, and the reference lives no longer than the guard.
-        self.slot(i).map(|p| unsafe { &*p })
-    }
-
-    fn get_mut(&mut self, i: usize) -> Option<&mut u64> {
-        // SAFETY: as `get`, and the guard is borrowed mutably for the reference's life.
-        self.slot(i).map(|p| unsafe { &mut *p })
-    }
-}
-
-impl std::ops::Index<usize> for MadeGuard<'_> {
-    type Output = u64;
-    fn index(&self, i: usize) -> &u64 {
-        self.get(i).expect("a slot past the heap's")
-    }
-}
-
-impl std::ops::IndexMut<usize> for MadeGuard<'_> {
-    fn index_mut(&mut self, i: usize) -> &mut u64 {
-        self.get_mut(i).expect("a slot past the heap's")
+/// The null kind of a null unordered buffer view: a raw one and a typed one
+/// are different nulls (`null_uav_buffer_desc`).
+fn null_kind_buf_uav(view: &View) -> u8 {
+    if null_uav_buffer_raw(view) {
+        NULL_KIND_BUF_UAV_RAW
+    } else {
+        NULL_KIND_BUF_UAV
     }
 }
 
@@ -121,9 +74,13 @@ pub(crate) struct HostHeap {
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Its lock is held by every making from the
-    /// read of the record to the end of its judgement.
-    made: Made,
+    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
+    /// so all 8 recording threads do not serialize on one global mutex.
+    made_locks: Box<[MadeStripe]>,
+    made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
+    /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
+    null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -147,6 +104,9 @@ pub(crate) struct HostHeap {
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
+    /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
+    strides_held: Box<[std::sync::atomic::AtomicU32]>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -159,6 +119,9 @@ pub(crate) struct HostHeap {
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
     buffers: Mutex<std::collections::BTreeSet<u32>>,
+    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
+    /// views skip locking `buffers` and `changed`.
+    is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -227,6 +190,34 @@ pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
 fn view_stride(view: &View) -> Option<u32> {
+    let (stride, raw, format) = view_elements(view)?;
+    Some(if stride > 0 {
+        stride
+    } else if raw {
+        1
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+    })
+}
+
+/// What else the table of strides says of a typed buffer view of an integer
+/// format (`larp_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
+/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
+/// 9a6c829d6.)
+fn view_kind(view: &View) -> u32 {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match view_elements(view) {
+        // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
+        // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
+        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
+        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+/// A buffer view's structure stride, whether it is raw, and its format;
+/// `None` if `view` is not a buffer view.
+fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -237,23 +228,16 @@ fn view_stride(view: &View) -> Option<u32> {
         _ => return None,
     };
     // SAFETY: buffer views' union members.
-    let (stride, raw, format) = unsafe {
+    Some(unsafe {
         if unordered {
             let d = uav_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
         } else {
             let d = srv_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
         }
-    };
-    Some(if stride > 0 {
-        stride
-    } else if raw {
-        1
-    } else {
-        crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes as u32)
     })
 }
 
@@ -321,13 +305,13 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        // Every host gets [`PORTABLE_VIEWS`]: the replacement shaders (`shaders/replace`) have this
-        // heap's slots built in (the null slot 999,999 that ends the heap, the null slot 606,782
-        // that ends the title's slots and the heap view at 606,783 after it, `title_end`). With
-        // [`UNCAPPED_VIEWS`] on AMD those slots held other views: the lighting and the ray-traced
-        // shadows read garbage and the picture came out black (AMD RDNA3). `LARP_VIEW_HEAP=uncapped`
-        // keeps the larger heap where the card takes it.
-        let uncapped = std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
+        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
+        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
+        // those slots so lighting & RT shadows read garbage and rendered pitch black!
+        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
+        let uncapped = std::env::var("LARP_VIEW_HEAP")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
         let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
@@ -546,7 +530,13 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made: Made::new(count as usize),
+            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -554,9 +544,18 @@ impl HostHeap {
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
+                let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
+                (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
+            } else {
+                Box::new([])
+            },
             strides,
             shifts,
             buffers: Mutex::default(),
+            is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             changed: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
@@ -1190,7 +1189,10 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let mut made = self.made.lock(index);
+        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -1207,7 +1209,7 @@ impl HostHeap {
             let [tag, i, generation] = super::read_record::<3>(handle);
             crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_ref());
         }
-        self.unmake(&mut made, index);
+        self.unmake(index);
         true
     }
 
@@ -1219,14 +1221,15 @@ impl HostHeap {
     /// Runs `f`, a write of a slot's record, under the lock every making
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
-    /// `index`: the slot written ([`Made`]: its stripe's lock).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let _made = match self.made.try_lock(index) {
-            Some(made) => made,
-            None => {
+        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let _made = match lock.try_lock() {
+            Ok(made) => made,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
                 #[cfg(feature = "diagnostics")]
                 super::RECORDS[super::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.made.lock(index)
+                lock.lock().unwrap_or_else(|e| e.into_inner())
             }
         };
         f()
@@ -1234,16 +1237,25 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake(&self, made: &mut MadeGuard<'_>, index: u32) {
-        let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
+    fn unmake(&self, index: u32) {
+        let Some(slot) = self.made.get(index as usize) else {
             return;
         };
+        let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return;
         }
         match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.cpu(index)),
-            None => null_view(self.cpu(index)),
+            Some(view) => {
+                null_for(&view, self.cpu(index));
+                self.null_kind[index as usize]
+                    .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
+            }
+            None => {
+                null_view(self.cpu(index));
+                self.null_kind[index as usize]
+                    .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         self.keep(index, None);
     }
@@ -1314,19 +1326,51 @@ impl HostHeap {
             }
             _ => {}
         }
+        let opt = crate::perf_flags::opt_view_mirror();
         let stride = view.and_then(view_stride);
+        // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
+        // view is a typed one of an integer format (its d16 accesses move
+        // bits); readers of the stride mask them off.
+        let kind = view.map_or(0, view_kind);
+        let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
+            let write_wc = if opt
+                && let Some(held) = self.strides_held.get(index as usize)
+            {
+                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+            } else {
+                true
+            };
+            if write_wc {
+                // SAFETY: inside the mapping; shaders read it while we write (a
+                // dword, either value is one the slot had).
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+            }
+        }
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if opt
+            && stride.is_none()
+            && self
+                .is_buffer
+                .get(word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
+        {
+            return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
+            if let Some(w) = self.is_buffer.get(word) {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            }
             buffers.insert(index);
             true
         } else {
+            if let Some(w) = self.is_buffer.get(word) {
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+            }
             buffers.remove(&index)
         };
         if was {
@@ -1649,30 +1693,25 @@ impl HostHeap {
             }
             return None;
         }
-        // A wait for another thread's making shows in the profiler as a zone of its own.
+        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let mut made = match self.made.try_lock(index) {
-            Some(made) => made,
-            None => {
-                let _wait = larp_tracy::zone_fine!("views: mirror waits for the lock");
-                self.made.lock(index)
-            }
-        };
+        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
-        let mut made = {
+        let _made_guard = {
             let free = if for_draw {
                 drawstat::add(drawstat::LOOKED, 1);
-                self.made.try_lock(index)
+                stripe.try_lock().ok()
             } else {
                 None
             };
             free.unwrap_or_else(|| {
                 let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                self.made.lock(index)
+                stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -1684,17 +1723,17 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || made[index as usize] != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
-            if made[index as usize] != 0 {
+            if prev_made != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
                     let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
-                    let was = made[index as usize];
+                    let was = prev_made;
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                         // The title makes views of no resource (null views): nothing to describe.
@@ -1764,7 +1803,11 @@ impl HostHeap {
                         });
                     }
                 }
-                made[index as usize] = 0;
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.null_kind[index as usize].store(
+                    if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 self.make_null(index);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
@@ -1778,7 +1821,7 @@ impl HostHeap {
             }
             return None;
         };
-        if !again && made[index as usize] == key {
+        if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
             if !for_draw {
@@ -1801,8 +1844,8 @@ impl HostHeap {
                         // made of from this record, which names another
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
-                        if again && made[index as usize] == key {
-                            made[index as usize] = REMADE_AWAY;
+                        if again && prev_made == key {
+                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1817,7 +1860,7 @@ impl HostHeap {
                 // is over. (A buffer view in a slot made from nothing, as
                 // buffer views written are, showed no texture: the registry
                 // is not asked.)
-                if view.is_buffer() && made[index as usize] == 0 {
+                if view.is_buffer() && prev_made == 0 {
                     crate::texevents::not_held(handle);
                 } else {
                     crate::texevents::not_shown(handle);
@@ -1862,7 +1905,7 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            made[index as usize] = if later { 0 } else { key };
+            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1895,7 +1938,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
-                        made[index as usize] = 0;
+                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -1905,8 +1948,21 @@ impl HostHeap {
             } else {
                 make(&view, self.cpu(index))
             };
+            let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.cpu(index));
+                let wanted = null_kind_for(&view);
+                if crate::perf_flags::opt_view_mirror()
+                    && prev_made == 0
+                    && wanted != NULL_KIND_OTHER
+                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                {
+                    skip_keep_none = true;
+                } else {
+                    null_for(&view, self.cpu(index));
+                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else if kept.is_some() {
+                self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -1924,7 +1980,9 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
-            self.keep(index, kept.flatten());
+            if !skip_keep_none {
+                self.keep(index, kept.flatten());
+            }
         }
         Some(view)
     }
@@ -1944,7 +2002,11 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let key = *self.made.lock(index).get(index as usize)?;
+        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return Some("null".into());
         }
@@ -1980,7 +2042,15 @@ impl HostHeap {
         if self.sampler || index >= self.count || (end != 0 && index >= end) {
             return (0, 0, 0, 4);
         }
-        let made = self.made.lock(index).get(index as usize).copied().unwrap_or(0);
+        let made = {
+            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.made
+                .get(index as usize)
+                .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+        };
         let kept = self
             .kept
             .get(index as usize)
@@ -2023,7 +2093,15 @@ impl HostHeap {
                 self.count
             );
         }
-        let made = self.made.lock(index).get(index as usize).copied().unwrap_or(0);
+        let made = {
+            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.made
+                .get(index as usize)
+                .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+        };
         let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let mut text = String::new();
         match &kept {
@@ -3597,11 +3675,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension)
     };
@@ -3615,6 +3689,41 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         )
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and
+/// structured views are made raw on the host (`buffer_uav`) and translated
+/// shaders read untyped buffers through raw handles. A view with no
+/// description is taken as raw, as most buffer reads are.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own
+/// view would be ([`null_uav_buffer_raw`]): GPU-based validation reports a
+/// typed null under a raw handle ("UAV Dimension Expected: RawBuffer,
+/// UAV Dimension In Descriptor: TypedBuffer").
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -3732,4 +3841,81 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
+        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
+        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
+        assert_eq!(view_kind(&uav(57, 0, 0)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
+        assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
+        assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
+        assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
+        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
+        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
+        assert_eq!(view_stride(&srv(12)), Some(8));
+        // What a shader reads of the stride.
+        let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
+        assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
+        assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
+    }
+
+    /// A null unordered buffer view is of the kind the view it stands for
+    /// would have been made: raw for a raw or structured view (made raw on
+    /// the host, and read through raw handles), typed for a typed one. A
+    /// typed null under a raw handle is what GPU-based validation reports
+    /// as "UAV Dimension Expected: RawBuffer, In Descriptor: TypedBuffer".
+    #[test]
+    fn a_null_unordered_buffer_view_is_raw_where_its_view_is() {
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS, "a raw view is R32_TYPELESS");
+                assert!(b.NumElements > 0);
+            } else {
+                assert_ne!(d.Format, DXGI_FORMAT_UNKNOWN, "a typed view has a format");
+            }
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))), "raw (R32_TYPELESS, RAW)");
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))), "structured");
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))), "placed raw");
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
+        // The slot's null kind tells raw and typed apart, so a slot holding
+        // one is made again when the title writes the other there.
+        assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
+        assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
+        assert_eq!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
+        // A view with no description (`View::Unordered(.., None)` over a
+        // buffer) is taken as raw, its null and its slot's null kind both.
+        let bare = View::Unordered(0, 0, None);
+        assert!(is_raw(null_uav_buffer_desc(&bare)), "no description");
+        assert_eq!(null_kind_buf_uav(&bare), NULL_KIND_BUF_UAV_RAW);
+        assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NULL_KIND_BUF_UAV_RAW);
+        assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NULL_KIND_BUF_UAV);
+    }
 }

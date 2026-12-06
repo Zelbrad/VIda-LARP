@@ -20,6 +20,11 @@
 //! `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`. Where the device has
 //! it every buffer view is made that way; where it has not (vkd3d-proton),
 //! by element as before.
+//!
+//! `LARP_BYTE_VIEWS=0` makes every buffer view by element, as on a device
+//! without them, so a device removal that goes with this path can be told
+//! from one that does not (a view ending past 4 GiB is then made null, as on
+//! any device without byte offset views; see [`srv`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -69,6 +74,12 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
+            if std::env::var("LARP_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+                tracing::info!(
+                    "buffer views by byte offset: off (LARP_BYTE_VIEWS=0), every buffer view is made by element"
+                );
+                return None;
+            }
             // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
             // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
             let mut options = [0i32; 4];
@@ -120,11 +131,13 @@ pub(crate) fn srv(
         // By element (a device without byte offset views, AMD RDNA 2 among them): a view that
         // ends past the buffer's first 4 GiB is one Microsoft's runtime does not take (see the
         // module notes); on such a device it removed the device or left a view that faulted.
-        // It is made a null view instead, said once.
+        // It is made a null view instead, said once. Not under Wine: vkd3d-proton takes a view
+        // by element anywhere in the buffer (module notes), so it is made as before there.
+        // (From iceboerg00/larp-amd 05e41403.)
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
         let end = (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element);
-        if element > 0 && end > LIMIT {
+        if element > 0 && end > LIMIT && !crate::host::on_wine() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -136,7 +149,7 @@ pub(crate) fn srv(
                 );
             });
             // SAFETY: a null view of the same kind into a slot of a heap of ours.
-            unsafe { device.CreateShaderResourceView(None, Some(desc), at) };
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
             crate::shows::wrote(at, None, "as a null buffer view");
             return;
         }

@@ -380,7 +380,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times() || stats()) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
         return;
     }
     LOCAL.with(|l| {
@@ -475,13 +475,6 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
 pub(crate) fn line(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
     tracing::debug!("  descriptor tables from the title's fills per frame: {}", text(&since(&SEEN, frames)));
-}
-
-/// `LARP_TABLE_STATS=1`: the counts kept and reported with every 5-s line of
-/// the frame rate ([`report`]), without the card's time.
-pub(crate) fn stats() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TABLE_STATS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Behind the report of the card's time (`LARP_CARD_TIMES`): the counts

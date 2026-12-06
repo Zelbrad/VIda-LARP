@@ -14,6 +14,9 @@
 //! only on a Series S; `apps/larp` detours its pick, after [`prepare`]
 //! or [`crate::fsr::prepare`] said one of the two is ready.
 //!
+//! DittoSR ([`DITTO`]) is a third answer, on the FSR path with its own
+//! FidelityFX runtime ([`crate::ffx::Library::Ditto`]).
+//!
 //! Which upscaler answers (the title's own, DLSS or FSR), and at what part
 //! of the output size the title renders for DLSS or FSR, is asked for at any
 //! time ([`ask_upscaler`], [`ask_scale`]: the layer's settings) and taken up
@@ -63,6 +66,7 @@ pub fn wanted() -> bool {
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
+pub const DITTO: u32 = 3;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -78,7 +82,7 @@ const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
+static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -101,7 +105,8 @@ const GRID: i32 = 16;
 fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
-        FSR => crate::fsr::ready(),
+        FSR => crate::fsr::ready(crate::ffx::Library::Amd),
+        DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
     }
 }
@@ -110,6 +115,7 @@ fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
         FSR => "FSR",
+        DITTO => "DittoSR",
         _ => "the title's own",
     }
 }
@@ -138,7 +144,7 @@ fn asked_for() -> u64 {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -188,7 +194,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -202,7 +208,11 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
-            FSR => said.push(match crate::fsr::version() {
+            DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
+                Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
+                None => larp_core::i18n::text("status.ditto_answers").to_owned(),
+            }),
+            FSR => said.push(match crate::fsr::version(crate::ffx::Library::Amd) {
                 Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.fsr_answers").to_owned(),
             }),
@@ -320,6 +330,212 @@ const PRESET_M: u32 = 13;
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
+}
+
+/// What NGX's header says of a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResultName {
+    /// The header's name for it, without the `NVSDK_NGX_Result_` or
+    /// `NVSDK_NGX_Result_FAIL_` before it.
+    pub name: &'static str,
+    /// The header's comment on it, in short.
+    pub meaning: &'static str,
+}
+
+/// The name and meaning NGX's header gives a failure (`NVSDK_NGX_Result`).
+/// None: a success, or a failure the header has no name for.
+///
+/// From `include/nvsdk_ngx_defs.h` of NVIDIA/DLSS (commit 9981c63), lines
+/// 96 to 178; each arm names the line of its value.
+pub(crate) fn result_name(result: u32) -> Option<ResultName> {
+    let (name, meaning) = match result {
+        // Line 102.
+        0xBAD0_0000 => ("Fail", "a failure of no named kind"),
+        // Line 106.
+        0xBAD0_0001 => (
+            "FeatureNotSupported",
+            "not supported by this system, card or graphics API",
+        ),
+        // Line 113.
+        0xBAD0_0002 => (
+            "PlatformError",
+            "an error in the graphics API, the operating system or a library NGX uses, such as NvAPI",
+        ),
+        // Line 118.
+        0xBAD0_0003 => (
+            "FeatureAlreadyExists",
+            "a feature with the same parameters exists already",
+        ),
+        // Line 121.
+        0xBAD0_0004 => ("FeatureNotFound", "no feature of this handle was found"),
+        // Line 125.
+        0xBAD0_0005 => (
+            "InvalidParameter",
+            "a parameter had the wrong value or type, or a required one was missing",
+        ),
+        // Line 130.
+        0xBAD0_0006 => (
+            "ScratchBufferTooSmall",
+            "a scratch buffer was needed, and none or too small a one was given",
+        ),
+        // Line 134.
+        0xBAD0_0007 => ("NotInitialized", "NGX was not initialised"),
+        // Line 138.
+        0xBAD0_0008 => (
+            "UnsupportedInputFormat",
+            "an input buffer has a format that is not supported",
+        ),
+        // Line 143.
+        0xBAD0_0009 => (
+            "RWFlagMissing",
+            "an output buffer does not allow unordered access",
+        ),
+        // Line 146.
+        0xBAD0_000A => ("MissingInput", "a required input was not given"),
+        // Line 150.
+        0xBAD0_000B => (
+            "UnableToInitializeFeature",
+            "the feature could not be initialised, likely because its library was not found",
+        ),
+        // Line 154.
+        0xBAD0_000C => ("OutOfDate", "a newer driver or feature library is needed"),
+        // Line 158.
+        0xBAD0_000D => ("OutOfGPUMemory", "not enough GPU memory"),
+        // Line 161.
+        0xBAD0_000E => (
+            "UnsupportedFormat",
+            "a buffer has a format that is not supported",
+        ),
+        // Line 165.
+        0xBAD0_000F => (
+            "UnableToWriteToAppDataPath",
+            "NGX has no permission to write to its data folder",
+        ),
+        // Line 169.
+        0xBAD0_0010 => (
+            "UnsupportedParameter",
+            "a parameter or its value is not supported by this version",
+        ),
+        // Line 173.
+        0xBAD0_0011 => (
+            "Denied",
+            "NVIDIA has restricted the feature for this application",
+        ),
+        // Line 177.
+        0xBAD0_0012 => (
+            "NotImplemented",
+            "not implemented in this version of NGX, the driver or the feature library",
+        ),
+        _ => return None,
+    };
+    Some(ResultName { name, meaning })
+}
+
+/// A result code as a message shows it: the number, and where the header
+/// names it ([`result_name`]) the name and meaning, as in
+/// `0xbad00005 (InvalidParameter: a parameter had the wrong value ...)`.
+pub(crate) fn result_text(result: u32) -> String {
+    match result_name(result) {
+        Some(ResultName { name, meaning }) => format!("{result:#x} ({name}: {meaning})"),
+        None => format!("{result:#x}"),
+    }
+}
+
+/// A feature's `FeatureInitResult` capability parameter as a message shows
+/// it: a result code ([`result_text`]) NGX gives as a signed integer, or
+/// that NGX gave none.
+pub(crate) fn init_result_text(init_result: Option<i32>) -> String {
+    init_result.map_or("not given".to_owned(), |result| result_text(result as u32))
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::{init_result_text, result_name, result_text, succeeded};
+
+    /// Every failure of the header's `NVSDK_NGX_Result`, in its order.
+    const NAMES: [(u32, &str); 19] = [
+        (0xBAD0_0000, "Fail"),
+        (0xBAD0_0001, "FeatureNotSupported"),
+        (0xBAD0_0002, "PlatformError"),
+        (0xBAD0_0003, "FeatureAlreadyExists"),
+        (0xBAD0_0004, "FeatureNotFound"),
+        (0xBAD0_0005, "InvalidParameter"),
+        (0xBAD0_0006, "ScratchBufferTooSmall"),
+        (0xBAD0_0007, "NotInitialized"),
+        (0xBAD0_0008, "UnsupportedInputFormat"),
+        (0xBAD0_0009, "RWFlagMissing"),
+        (0xBAD0_000A, "MissingInput"),
+        (0xBAD0_000B, "UnableToInitializeFeature"),
+        (0xBAD0_000C, "OutOfDate"),
+        (0xBAD0_000D, "OutOfGPUMemory"),
+        (0xBAD0_000E, "UnsupportedFormat"),
+        (0xBAD0_000F, "UnableToWriteToAppDataPath"),
+        (0xBAD0_0010, "UnsupportedParameter"),
+        (0xBAD0_0011, "Denied"),
+        (0xBAD0_0012, "NotImplemented"),
+    ];
+
+    #[test]
+    fn every_failure_of_the_header_has_its_name() {
+        for (at, (result, name)) in NAMES.into_iter().enumerate() {
+            assert_eq!(result, 0xBAD0_0000 + at as u32, "{name}");
+            assert!(!succeeded(result), "{name}");
+            assert_eq!(
+                result_name(result).map(|named| named.name),
+                Some(name),
+                "{result:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_name_has_a_meaning_of_its_own() {
+        let meanings: std::collections::BTreeSet<&str> = NAMES
+            .iter()
+            .filter_map(|&(result, _)| result_name(result))
+            .map(|named| named.meaning)
+            .collect();
+        assert_eq!(meanings.len(), NAMES.len(), "{meanings:?}");
+        assert!(meanings.iter().all(|meaning| !meaning.is_empty()));
+    }
+
+    #[test]
+    fn a_result_the_header_names_is_shown_with_its_name_and_meaning() {
+        assert_eq!(
+            result_text(0xBAD0_0005),
+            "0xbad00005 (InvalidParameter: a parameter had the wrong value or type, or a required one was missing)"
+        );
+        assert_eq!(
+            result_text(0xBAD0_0000),
+            "0xbad00000 (Fail: a failure of no named kind)"
+        );
+        assert!(result_text(0xBAD0_0012).starts_with("0xbad00012 (NotImplemented: "));
+    }
+
+    #[test]
+    fn a_result_the_header_does_not_name_is_shown_as_its_number() {
+        // One past the header's last, a success and a number of another library's.
+        for (result, shown) in [
+            (0xBAD0_0013, "0xbad00013"),
+            (1, "0x1"),
+            (0x8007_000E, "0x8007000e"),
+        ] {
+            assert_eq!(result_name(result), None, "{shown}");
+            assert_eq!(result_text(result), shown);
+        }
+    }
+
+    #[test]
+    fn a_feature_init_result_is_shown_as_the_result_code_it_is() {
+        // 0xBAD0000B as NGX gives it, in a signed integer.
+        let shown = init_result_text(Some(0xBAD0_000B_u32 as i32));
+        assert!(
+            shown.starts_with("0xbad0000b (UnableToInitializeFeature: "),
+            "{shown}"
+        );
+        assert_eq!(init_result_text(Some(1)), "0x1");
+        assert_eq!(init_result_text(None), "not given");
+    }
 }
 
 // The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
@@ -708,14 +924,20 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     if !succeeded(result) {
-        return Err(format!("NGX init refused ({result:#x}; core {core})"));
+        return Err(format!(
+            "NGX init refused ({}; core {core})",
+            result_text(result)
+        ));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
     if !succeeded(result) || caps.is_null() {
-        return Err(format!("NGX gave no capability parameters ({result:#x})"));
+        return Err(format!(
+            "NGX gave no capability parameters ({})",
+            result_text(result)
+        ));
     }
     let map = Map { params: caps, layout };
     let available = map.get_i32(c"SuperSampling.Available");
@@ -728,8 +950,9 @@ pub fn prepare() -> Result<String, String> {
     }
     if available != Some(1) {
         return Err(format!(
-            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}; \
+            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
              model folder {})",
+            init_result_text(init_result),
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
@@ -788,7 +1011,7 @@ impl Drop for Feature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
+                tracing::warn!(result = %result_text(result), "DLSS: a feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
         }
@@ -918,12 +1141,13 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_UNKNOWN_DESCTYPE;
     }
     let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
     let (fsr, code) = match upscaler {
-        FSR => {
-            let (fsr, code) = crate::fsr::create(desc);
+        FSR | DITTO => {
+            let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
+            let (fsr, code) = crate::fsr::create(library, desc);
             (Some(fsr), code)
         }
         _ => (None, FFX_OK),
@@ -1071,7 +1295,7 @@ fn once_failed(what: &str, result: u32) {
     if !SAID.swap(true, Relaxed) {
         tracing::error!(
             what,
-            result = format_args!("{result:#x}"),
+            result = %result_text(result),
             "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
         );
     }
@@ -1446,7 +1670,7 @@ unsafe impl Sync for Feature {}
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready() {
+    if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;

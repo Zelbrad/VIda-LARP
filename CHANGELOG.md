@@ -3,6 +3,33 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [VIda LARP 1.1] - 2026-12-06
+
+VIda LARP 1.0's changes moved onto larp-amd v1.1.8 (`iceboerg00/larp-amd` `0e95de6`).
+
+### From larp-amd v1.1.8
+- **Cutscene audio**: the XMA decoder's state and its ring have locks of their own, so the title's
+  mixer no longer waits on a decoder and sound no longer drops out in cinematics.
+- Ray tracing's UAV barriers only where needed, the 5 s sweep without a wait for the card, leak fixes,
+  a cap on views without an owner, PSO blobs scoped to their device; `LARP_EVEN_PACING` upstream.
+
+### Added
+- **`LARP_WARM_ALL=1`** (the package's launchers): every listed pipeline is created at the menu,
+  from its blob if it has one, none passed over, so the AMD driver compiles and keeps each one there
+  and not on the first drive that asks for it. Quad mask variants are made for every listed pipeline
+  that draws to a target set a variant was drawn with (not only for keys a draw asked for before).
+  The first menu after an update waits longer once; the process holds some 3 to 4 GB more memory.
+
+### Changed
+- The package's launchers set `LARP_NO_LIVE_QUADS=0`: shaders translated as in 1.0, so the shader
+  cache stays valid and the picture is the same (larp-amd 1.1.8 changes some 3,400 pixel shaders on
+  AMD by default, a crash fix for other cards).
+
+### Removed
+- The 2560x1080 output size of 1.0 (3440x1440 kept), the even pacing of generated frames
+  (`LARP_FG_PACING=even`) and 1.0's test switches (`LARP_TABLE_STATS`, `LARP_FG_FLAGS_ADD`/`_REMOVE`,
+  `LARP_FG_FIXED_CAMERA`): they did not carry over to larp-amd 1.1.8's frame generation.
+
 ## [VIda LARP 1.0] - 2026-12-06
 
 `Zelbrad/VIda-LARP`: this fork with the look and pacing of the VIda build, for AMD Radeon RX 9000.

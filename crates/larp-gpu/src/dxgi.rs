@@ -219,44 +219,8 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
-/// An ultrawide output size asked for (`LARP_RESOLUTION` or the settings
-/// file), set before the title runs (`apps/larp` `run.rs`).
-static ULTRAWIDE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-
-/// Reports `w` x `h` as the display's mode, if it is not 16:9: the title has
-/// no mode of that shape and clamps to a 16:9 one otherwise. Call before the
-/// title runs.
-pub fn report_ultrawide(w: u32, h: u32) {
-    let _ = ULTRAWIDE.set((w, h));
-}
-
-/// The ultrawide output size, if one was asked for ([`report_ultrawide`]).
-pub fn ultrawide() -> Option<(u32, u32)> {
-    ULTRAWIDE.get().copied()
-}
-
-fn display_size() -> (u32, u32) {
-    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
-        let asked = ULTRAWIDE.get().copied();
-        let size = match asked {
-            Some((w, h)) if h > 0 && (u64::from(w) * 9).abs_diff(u64::from(h) * 16) > u64::from(h) / 4 => (w, h),
-            _ => (3840, 2160),
-        };
-        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
-        size
-    })
-}
-
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// Report the native mode selected at startup. Other profiles keep the
+/// console's default 4K display. The title enumerates one mode at 60 Hz.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -276,7 +240,7 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
-    let (width, height) = display_size();
+    let (width, height) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
     let mode = Mode {
         width,
         height,
