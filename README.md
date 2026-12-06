@@ -14,9 +14,9 @@ larp-amd with the VIda build's picture and pacing: no vignette, true ultrawide (
 
 ## Which one to play
 
-**LARP default** (`Play-Default.cmd`): for a PC like the one this was tested on (Intel Core i5-13500, AMD Radeon RX 9070, 32 GB DDR5-6000) or a slower one. Use it if you are not sure.
+**LARP default (low RT)** (`Play-Default.cmd`): for a PC like the one this was tested on (Intel Core i5-13500, AMD Radeon RX 9070, 32 GB DDR5-6000) or a slower one. Use it if you are not sure.
 
-**VIda recommended** (`Play-Max.cmd`): VIda's settings (reflections, mirrors, BVH and
+**VIda recommended (ultra RT)** (`Play-Max.cmd`): VIda's settings (reflections, mirrors, BVH and
 ray-traced sun shadows ultra, global illumination high, render size 0.86 of the output). It looks a
 lot better, but runs **about 6 fps (about 20%) slower** than LARP default. Pick it if your PC is faster
 than the one above: above all a faster CPU (the game is held back by the CPU on that PC, not the

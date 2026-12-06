@@ -3,9 +3,9 @@
 <text x="16" y="32" font-size="18" font-weight="600" fill="#191919">LARP default vs VIda recommended: game frames per second</text>
 <text x="16" y="54" font-size="13" fill="#666666">RX 9070 + i5-13500 + 32 GB DDR5, 3440x1440, FSR quality. Before frame generation (it shows about twice as many).</text>
 <rect x="16" y="70" width="12" height="12" rx="2" fill="#257de0"/>
-<text x="34" y="81" font-size="13" fill="#191919">LARP default</text>
+<text x="34" y="81" font-size="13" fill="#191919">LARP default (low RT)</text>
 <rect x="236" y="70" width="12" height="12" rx="2" fill="#f47230"/>
-<text x="254" y="81" font-size="13" fill="#191919">VIda recommended</text>
+<text x="254" y="81" font-size="13" fill="#191919">VIda recommended (ultra RT)</text>
 <text x="48" y="352.0" font-size="12" text-anchor="end" fill="#666666">0</text>
 <line x1="56" x2="736" y1="287.0" y2="287.0" stroke="#e7e7e7" stroke-width="1"/>
 <text x="48" y="291.0" font-size="12" text-anchor="end" fill="#666666">10</text>
