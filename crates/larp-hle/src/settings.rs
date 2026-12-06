@@ -169,7 +169,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
+    let Some(var) = s.env else {
+        // `LARP_SET_<KEY>` (the key in capitals, `LARP_SET_GLOBAL_ILLUMINATION_QUALITY=ultra`):
+        // any of the title's own fields without a variable of its own, by one of its values, so
+        // a launcher can set it for its runs without writing the settings file.
+        if !matches!(s.target, Target::Field { .. }) {
+            return None;
+        }
+        let text = std::env::var(format!("LARP_SET_{}", s.key.to_ascii_uppercase())).ok()?;
+        let i = parse(s, text.trim())??;
+        return Some((text.trim().to_owned(), s.choices[i].value));
+    };
     let text = std::env::var(var).ok()?;
     let value = match s.target {
         Target::UpscalerScale => text
@@ -630,6 +640,21 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     }
 }
 
+/// The size of the title's legacy UI layout (settings +0x63C/+0x640) for an
+/// output of `w` x `h`: 3840x2160, the size its interface is authored at,
+/// for 16:9 and narrower outputs; for a wider one (3440x1440, 2560x1080) the
+/// output's shape at the same 2160 height (5160x2160, 5120x2160), so the
+/// interface is not laid out 16:9 and stretched sideways onto the screen
+/// (round prompts drawn as wide ovals); it stays anchored to the corners.
+pub fn legacy_ui_size(w: u32, h: u32) -> (u32, u32) {
+    if h == 0 || u64::from(w) * 9 <= u64::from(h) * 16 + u64::from(h) / 4 {
+        return (3840, 2160);
+    }
+    // Even width, at most 8K (the largest the title's pool patch is sized for here).
+    let uw = (u64::from(w) * 2160 / u64::from(h)).min(7680) as u32 & !1;
+    (uw.max(3840), 2160)
+}
+
 /// Puts an option's value into a settings block; nothing for one of the
 /// layer's own options.
 ///
@@ -648,9 +673,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
+                    let (uw, uh) = legacy_ui_size(w, h);
                     write(block, 0x638, Kind::Bool, 1.0);
-                    write(block, 0x63C, Kind::U32, 3840.0);
-                    write(block, 0x640, Kind::U32, 2160.0);
+                    write(block, 0x63C, Kind::U32, f64::from(uw));
+                    write(block, 0x640, Kind::U32, f64::from(uh));
                 }
             }
             Target::UpscalerScale
@@ -680,13 +706,19 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let mut own = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if first {
+                    own.push(format!("{} {}", o.def.key, o.number(was)));
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -718,6 +750,8 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        // The title's own values of the rest (its console preset: what "default" is).
+        println!("settings       the title's own values: {}", own.join(", "));
     }
 }
 

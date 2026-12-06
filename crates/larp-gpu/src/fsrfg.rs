@@ -120,6 +120,18 @@ struct Configure {
     frame: u64,
 }
 
+/// `LARP_FG_FIXED_CAMERA=1`: the preparation is given VIda's fixed camera.
+fn fixed_camera() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_FIXED_CAMERA").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FSR frame generation: the preparation is given a fixed camera (LARP_FG_FIXED_CAMERA=1), not the title's");
+        }
+        on
+    })
+}
+
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
 #[repr(C)]
 struct Prepare {
@@ -196,7 +208,26 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
             flags |= flag;
         }
     }
-    flags
+    // `LARP_FG_FLAGS_ADD` / `LARP_FG_FLAGS_REMOVE` (numbers, 0x.. or decimal): creation flags put
+    // in or taken out, to try what VIda gives (0b11110: vectors at output, jittered, depth inverted,
+    // depth infinite) against the dark smears frame generation leaves on a car's back at speed.
+    let read = |name: &str| {
+        std::env::var(name).ok().and_then(|v| {
+            let v = v.trim().to_owned();
+            match v.strip_prefix("0x") {
+                Some(h) => u32::from_str_radix(h, 16).ok(),
+                None => v.parse::<u32>().ok(),
+            }
+        })
+    };
+    let (add, remove) = (read("LARP_FG_FLAGS_ADD").unwrap_or(0), read("LARP_FG_FLAGS_REMOVE").unwrap_or(0));
+    if add | remove != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(add, remove, base = flags, "FSR frame generation: creation flags changed by LARP_FG_FLAGS_ADD/REMOVE")
+        });
+    }
+    (flags | add) & !remove
 }
 
 /// The swap chain's colour space is left at DXGI's default, which for a
@@ -361,6 +392,16 @@ impl Context {
             right: f.right,
             forward: f.forward,
         };
+        // LARP_FG_FIXED_CAMERA=1: the camera as VIda gives it (at the origin, the unit axes), not the
+        // title's: a test of whether the camera's pose is behind the background drawn over a fast
+        // car's edge in generated frames.
+        let mut prepare = prepare;
+        if fixed_camera() {
+            prepare.position = [0.0; 3];
+            prepare.up = [0.0, 1.0, 0.0];
+            prepare.right = [1.0, 0.0, 0.0];
+            prepare.forward = [0.0, 0.0, 1.0];
+        }
         // SAFETY: as above; an open list of ours and live textures.
         let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
         if result != OK {

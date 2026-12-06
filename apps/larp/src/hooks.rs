@@ -47,7 +47,10 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     let surface_64k = |sw: u32, sh: u32| -> u64 {
         u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    // The legacy UI surfaces have the legacy UI layout's size: 3840x2160, or wider at the same
+    // height for an ultrawide output (`larp_hle::settings::legacy_ui_size`).
+    let (uw, uh) = larp_hle::settings::legacy_ui_size(w, h);
+    let total = surface_64k(uw, uh) * 2 + surface_64k(w, h) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
 
@@ -100,6 +103,189 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// The retail build these title offsets are for (as [`ui_pool_for_resolution`]).
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// Whether `w` x `h` is not 16:9 (within a quarter pixel of height).
+fn not_16_9(w: u32, h: u32) -> bool {
+    h > 0 && (u64::from(w) * 9).abs_diff(u64::from(h) * 16) > u64::from(h) / 4
+}
+
+/// An ultrawide output size (3440x1440, 2560x1080) for the retail build, from
+/// ReVIctory/VIda's `victory-loader` `resolution.rs` (GPL-3.0):
+/// - slot 1 of the title's own display mode table (`1664x936 @ 60` at
+///   `+0x615C0D0`, read only by `+0x5A38A31`) becomes the size, so the mode
+///   match finds it exactly (`3840x2160` stays for the 4K checks);
+/// - the store at `+0x5E13216` that overwrites the true `width / height`
+///   aspect with a fixed 4:3 / 16:9 one is taken out (Hor+ field of view);
+/// - the back buffer pool's "less than 2 MB left over" check at `+0x247AF25`
+///   (`cmp rax, 1FFFFFh ; jbe +1 ; int3`) jumps over the `int3`;
+/// - the screen size: `+0x22434A0` from `+0x224352B` hands the live settings'
+///   size (`+0x204`/`+0x208`) to `+0x2478130`, the one writer of the screen
+///   size, which the back buffers take; here the size asked for is written
+///   into the settings and handed on ([`output_code`]). Without it the title
+///   upscales to the size but presents a 3840x2160 back buffer.
+pub fn ultrawide(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
+    if blake3_hex != RETAIL_BUILD || !not_16_9(w, h) {
+        return;
+    }
+    larp_hle::dxgi::report_ultrawide(w, h);
+    let mut mode = Vec::with_capacity(16);
+    for v in [w, h, 60, 1] {
+        mode.extend(v.to_le_bytes());
+    }
+    let sites: [(usize, &str, &[u8], Vec<u8>); 4] = [
+        (OUTPUT_AT, "screen size from the settings", &OUTPUT_BYTES, output_code(w, h)),
+        (
+            0x0615_C0D0,
+            "display mode table slot 1",
+            &[0x80, 0x06, 0, 0, 0xA8, 0x03, 0, 0, 0x3C, 0, 0, 0, 0x01, 0, 0, 0],
+            mode,
+        ),
+        (0x05E1_3216, "aspect snap to 16:9", &[0xC5, 0xFA, 0x11, 0x05, 0x22, 0x01, 0x20, 0x02], vec![0x90; 8]),
+        (
+            0x0247_AF25,
+            "back buffer pool left-over check",
+            &[0x48, 0x3D, 0xFF, 0xFF, 0x1F, 0x00, 0x76, 0x01],
+            vec![0x48, 0x3D, 0xFF, 0xFF, 0x1F, 0x00, 0xEB, 0x01],
+        ),
+    ];
+    for (rva, what, old, new) in sites {
+        // SAFETY: the retail build (its hash), mapped at `base`, its bytes compared before the
+        // write; no title code runs yet.
+        match unsafe { larp_loader::patch(base + rva, old, &new) } {
+            Ok(()) => tracing::info!(width = w, height = h, "ultrawide: {what} at title+{rva:#x} patched"),
+            Err(e) => tracing::warn!("ultrawide: {what} at title+{rva:#x} not patched: {e}"),
+        }
+    }
+    println!("resolution     ultrawide {w}x{h}: screen size, mode table, true aspect");
+}
+
+/// `+0x22434A0` from `+0x224352B` to `+0x2243568` (VIda `resolution.rs` `OUTPUT`).
+const OUTPUT_AT: usize = 0x0224_352B;
+const OUTPUT_BYTES: [u8; 61] = [
+    0x8b, 0x0d, 0x9b, 0x03, 0x70, 0x08, // mov ecx, [+0xa9438cc]
+    0x8b, 0x86, 0x04, 0x02, 0x00, 0x00, // mov eax, [rsi+204h]
+    0x39, 0xc1, 0x75, 0x0d, // cmp ecx, eax ; jne
+    0x8b, 0x96, 0x08, 0x02, 0x00, 0x00, // mov edx, [rsi+208h]
+    0xe8, 0xea, 0x4b, 0x23, 0x00, 0xeb, 0x20, // call +0x2478130 ; jmp +0x2243568
+    0x8b, 0xbe, 0x08, 0x02, 0x00, 0x00, // mov edi, [rsi+208h]
+    0x8b, 0x2d, 0x7c, 0x03, 0x70, 0x08, // mov ebp, [+0xa9438d0]
+    0x89, 0xc1, 0x89, 0xfa, // mov ecx, eax ; mov edx, edi
+    0xe8, 0xd3, 0x4b, 0x23, 0x00, // call +0x2478130
+    0x39, 0xfd, 0x74, 0x07, 0xb1, 0x01, // cmp ebp, edi ; je ; mov cl, 1
+    0xe8, 0x38, 0x8e, 0xb4, 0xfe, // call +0xd8c3a0
+];
+/// The screen size setter, the screen height, and what is called when the height changed.
+const SET_SCREEN_SIZE: usize = 0x0247_8130;
+const SCREEN_HEIGHT: usize = 0x0a94_38d0;
+const HEIGHT_CHANGED: usize = 0x00d8_c3a0;
+
+/// `rel32` from the end of an instruction at image offset `next` to `to`.
+fn rel_in_image(to: usize, next: usize) -> [u8; 4] {
+    ((to as i64 - next as i64) as i32).to_le_bytes()
+}
+
+/// What goes at [`OUTPUT_AT`] for `width` x `height` (the same length): the
+/// size written into the live settings, handed to the screen size setter, and
+/// the title's own call when the height changed.
+fn output_code(width: u32, height: u32) -> Vec<u8> {
+    let at = OUTPUT_AT;
+    let end = OUTPUT_BYTES.len();
+    let mut c = Vec::with_capacity(end);
+    c.push(0xb8); // mov eax, width
+    c.extend(width.to_le_bytes());
+    c.extend([0x89, 0x86, 0x04, 0x02, 0x00, 0x00]); // mov [rsi+204h], eax
+    c.push(0xbf); // mov edi, height
+    c.extend(height.to_le_bytes());
+    c.extend([0x89, 0xbe, 0x08, 0x02, 0x00, 0x00]); // mov [rsi+208h], edi
+    c.extend([0x8b, 0x2d]); // mov ebp, [screen height]
+    c.extend(rel_in_image(SCREEN_HEIGHT, at + c.len() + 4));
+    c.extend([0x89, 0xc1, 0x89, 0xfa]); // mov ecx, eax ; mov edx, edi
+    c.push(0xe8); // call the setter
+    c.extend(rel_in_image(SET_SCREEN_SIZE, at + c.len() + 4));
+    c.extend([0x39, 0xfd, 0x74, (end - (c.len() + 4)) as u8]); // cmp ebp, edi ; je end
+    c.extend([0xb1, 0x01, 0xe8]); // mov cl, 1 ; call
+    c.extend(rel_in_image(HEIGHT_CHANGED, at + c.len() + 4));
+    c.extend([0xeb, (end - (c.len() + 2)) as u8]); // jmp end
+    c.resize(end, 0xcc);
+    c
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn output_bytes_decode_to_the_title_targets() {
+        // The original's calls: +0x224352b+22 calls +0x2478130, +0x224352b+56 calls +0xd8c3a0.
+        let call = |at: usize| (OUTPUT_AT + at + 5) as i64 + i64::from(i32::from_le_bytes(OUTPUT_BYTES[at + 1..at + 5].try_into().unwrap()));
+        assert_eq!(call(22), SET_SCREEN_SIZE as i64);
+        assert_eq!(call(45), SET_SCREEN_SIZE as i64);
+        assert_eq!(call(56), HEIGHT_CHANGED as i64);
+        let c = output_code(3440, 1440);
+        assert_eq!(c.len(), OUTPUT_BYTES.len());
+    }
+}
+
+/// All-zero input for `Vignette::PackParams` (read with `vmovaps`: 16-byte
+/// aligned): intensity 0, color 0, radii clamped by the title.
+#[repr(C, align(16))]
+struct ZeroVignette([u8; 64]);
+static ZERO_VIGNETTE: ZeroVignette = ZeroVignette([0; 64]);
+static VIGNETTE_PACK: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `Vignette::PackParams(out, in)` (`+0x67E270`): `rdx` (`in`)
+/// pointed at the all-zero input, then a jump into the function as it was.
+/// Nothing else is touched (no frame of ours, every other register and the
+/// stack as the title's caller left them), as VIda's stub does.
+#[unsafe(naked)]
+extern "system" fn vignette_pack() {
+    core::arch::naked_asm!(
+        "lea rdx, [rip + {zero}]",
+        "jmp qword ptr [rip + {original}]",
+        zero = sym ZERO_VIGNETTE,
+        original = sym VIGNETTE_PACK,
+    )
+}
+
+/// No vignette (`LARP_VIGNETTE=0`), from ReVIctory/VIda's `victory-loader`
+/// `postfx.rs` (GPL-3.0): every vignette of the game (TimeCycle, script and
+/// effect layers, interface) packs its parameters through `+0x67E270`.
+pub fn no_vignette(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_VIGNETTE").map_or(true, |v| v.trim() != "0") || blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    // push rsi ; push rdi ; push rbx ; sub rsp, 60h
+    const ENTRY: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60];
+    const RVA: usize = 0x0067_E270;
+    // SAFETY: the retail build (its hash), mapped at `base`, the entry compared first; the hook
+    // has the function's signature; no title code runs yet.
+    match unsafe { larp_loader::detour(base + RVA, &ENTRY, &[], vignette_pack as *const () as usize, &VIGNETTE_PACK) } {
+        Ok(()) => {
+            tracing::info!("vignette: off (Vignette::PackParams at title+{RVA:#x})");
+            println!("vignette       off");
+        }
+        Err(e) => tracing::warn!("vignette: not taken out: {e}"),
+    }
+    // The exposure spot meter's black vignettes when aiming (`SPOTMETER_aiming`, +0x496AAF) and
+    // when moving fast (`SPOTMETER_fast`, +0x496B47): each block's `jne` becomes `jmp`, so neither
+    // applies (VIda `vi_patch.rs`, VI-Patch's "No Vignette"; the composite's own vignette goes in
+    // the shaders, `larp_gpu` `postfx_strip`).
+    const AIM: [u8; 9] = [0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27];
+    const FAST: [u8; 12] = [0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43];
+    for (rva, old, what) in [(0x0049_6AAFusize, &AIM[..], "aiming"), (0x0049_6B47, &FAST[..], "moving fast")] {
+        let mut new = old.to_vec();
+        let at = new.len() - 2;
+        new[at] = 0xEB;
+        // SAFETY: as above; the whole compared bytes are written back with one opcode changed.
+        match unsafe { larp_loader::patch(base + rva, old, &new) } {
+            Ok(()) => tracing::info!("vignette: off when {what} (title+{rva:#x})"),
+            Err(e) => tracing::warn!("vignette: the one when {what} is not taken out: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::ui_pool_bytes_for;
@@ -111,6 +297,17 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+    }
+
+    #[test]
+    fn ultrawide_ui_keeps_the_screen_shape() {
+        use larp_hle::settings::legacy_ui_size;
+        assert_eq!(legacy_ui_size(3440, 1440), (5160, 2160));
+        assert_eq!(legacy_ui_size(2560, 1080), (5120, 2160));
+        assert_eq!(legacy_ui_size(2560, 1440), (3840, 2160));
+        assert_eq!(legacy_ui_size(1920, 1200), (3840, 2160));
+        // Two 5160x2160 legacy surfaces and two 3440x1440 targets: 128 MiB.
+        assert_eq!(ui_pool_bytes_for(3440, 1440), 0x0800_0000);
     }
 }
 

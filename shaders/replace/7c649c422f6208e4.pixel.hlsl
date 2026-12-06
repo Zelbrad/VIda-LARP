@@ -365,18 +365,16 @@ void frag_main()
     float _1142 = mad(_69, TEXCOORD.x, _1136);
     float _1143 = mad(_70, TEXCOORD.x, _1138);
     float _1144 = mad(_71, TEXCOORD.x, _1132);
-    precise float _72 = _970 * _761;
-    float _1148 = ((_970 == 0.0f) || (_761 == 0.0f)) ? 0.0f : _72;
-    precise float _73 = _971 * _762;
-    float _1152 = ((_971 == 0.0f) || (_762 == 0.0f)) ? 0.0f : _73;
-    precise float _74 = _1148 * _1144;
-    float _1156 = ((_1148 == 0.0f) || (_1144 == 0.0f)) ? 0.0f : _74;
-    precise float _75 = _1152 * _1143;
-    float _1161 = ((_1152 == 0.0f) || (_1143 == 0.0f)) ? 0.0f : _75;
-    precise float _76 = _964 * _763;
-    float _1166 = ((_964 == 0.0f) || (_763 == 0.0f)) ? 0.0f : _76;
-    precise float _77 = _1166 * _1142;
-    float _1170 = ((_1166 == 0.0f) || (_1142 == 0.0f)) ? 0.0f : _77;
+    // VIda LARP: the screen gradient ("dark edges": the top-bottom colour _964/_970/_971 and the
+    // left-right one _1142/_1143/_1144) taken out, its six multiplies made multiplies by 1.0, as VIda's
+    // translator does for the composite (and larp_gpu postfx_strip for the luminance grid's copy of them,
+    // which must go with it or the grid's cells show as squares where bright meets dark).
+    float _1148 = _761;
+    float _1152 = _762;
+    float _1156 = _1148;
+    float _1161 = _1152;
+    float _1166 = _763;
+    float _1170 = _1166;
     // Row 0x260 (.w 0x26c: console 0x40c, 0x8d8) and the falloff from rows 0x250, 0x270 and 0x280 that the
     // console computes twice with the same operands (0x424-0x4b0 and 0x8f8-0x984): once, here, where 0x26c is
     // not 0 (both uses test it). The console's two arms under EXEC (0x470 v_cmpx_gt_f32 1.0, 0x484 the other
@@ -1102,7 +1100,9 @@ void frag_main()
     uint _3690;
     uint _3691;
     uint _3692;
-    if (asuint(_3449) == 0u)
+    // VIda LARP: no vignette (the else block is ApplyVignette; VIda's translator makes its guard an
+    // unconditional branch past it).
+    if (true || asuint(_3449) == 0u)
     {
         _3690 = _3412;
         _3691 = _3413;
@@ -1277,7 +1277,8 @@ void frag_main()
     uint _3972;
     uint _3973;
     uint _3974;
-    if (asuint(_3856) == 0u)
+    // VIda LARP: no whole-screen overlay texture blended over the picture (as with its weight 0).
+    if (true || asuint(_3856) == 0u)
     {
         _3972 = asuint(_3896);
         _3973 = asuint(_3898);

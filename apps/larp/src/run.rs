@@ -202,6 +202,12 @@ pub fn run(
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Ours, after every hook of larp's (its thread arrays' move goes in before any hook): no
+    // vignette (LARP_VIGNETTE=0), and an ultrawide output size's mode and aspect.
+    crate::hooks::no_vignette(&hash, image.base());
+    if let Some(res) = larp_hle::settings::requested_resolution() {
+        crate::hooks::ultrawide(&hash, image.base(), res);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

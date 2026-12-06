@@ -11885,6 +11885,140 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// Freezes and memory, for the diagnostic log (`LARP_HITCH_MS`, `LARP_MEMORY_LOG_S`).
+    hitch: Hitch,
+}
+
+/// The counters a freeze line reports, as read at a present.
+#[derive(Default, Clone, Copy)]
+struct HitchCounters {
+    made: u64,
+    loaded: u64,
+    drawn: u64,
+    dispatched: u64,
+    dropped: u64,
+    prep_us: u64,
+    wait_us: u64,
+    copy_us: u64,
+    copy_bytes: u64,
+    back_us: u64,
+    back_bytes: u64,
+}
+
+impl HitchCounters {
+    fn read() -> Self {
+        let [made, loaded, _, _] = crate::pipeline::host_counts();
+        HitchCounters {
+            made,
+            loaded,
+            drawn: crate::draw::drawn(),
+            dispatched: crate::draw::dispatched(),
+            dropped: crate::draw::dropped_now(),
+            prep_us: SUBMISSION_US[0].load(Ordering::Relaxed),
+            wait_us: SUBMISSION_US[1].load(Ordering::Relaxed),
+            copy_us: PREPARING[0].load(Ordering::Relaxed),
+            copy_bytes: PREPARING[1].load(Ordering::Relaxed),
+            back_us: COPY_BACK[0].load(Ordering::Relaxed),
+            back_bytes: COPY_BACK[1].load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Freezes (`LARP_HITCH_MS`) and memory (`LARP_MEMORY_LOG_S`) for the diagnostic log.
+#[derive(Default)]
+struct Hitch {
+    last: Option<HitchCounters>,
+    memory_at: Option<std::time::Instant>,
+    count: u64,
+}
+
+fn env_u64(name: &str) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+fn hitch_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| env_u64("LARP_HITCH_MS"))
+}
+
+fn memory_log_s() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| env_u64("LARP_MEMORY_LOG_S"))
+}
+
+/// GB: the process in physical memory, its private commit; the PC's physical memory free, commit left.
+fn hitch_memory() -> (f64, f64, f64, f64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    (gb(c.WorkingSetSize as u64), gb(c.PagefileUsage as u64), gb(m.ullAvailPhys), gb(m.ullAvailPageFile))
+}
+
+impl Hitch {
+    /// A present came `gap` after the one before.
+    fn frame(&mut self, gap: std::time::Duration) {
+        let limit = hitch_ms();
+        let every = memory_log_s();
+        if limit == 0 && every == 0 {
+            return;
+        }
+        let now = HitchCounters::read();
+        let before = self.last.replace(now).unwrap_or(now);
+        let ms = gap.as_secs_f64() * 1e3;
+        if limit > 0 && ms >= limit as f64 {
+            self.count += 1;
+            let d = |a: u64, b: u64| a.saturating_sub(b);
+            let (ws, commit, free, left) = hitch_memory();
+            let [_, _, making_now, waiting] = crate::pipeline::host_counts();
+            tracing::info!(
+                "hitch #{}: {:.0} ms between presents; in it: pipelines compiled {}, loaded from the cache {}, \
+                 being compiled now {}, queued {}; draws {}, dispatches {}, dropped {}; submissions preparing {:.1} ms, \
+                 waiting for the card {:.1} ms; copies {:.1} ms {:.1} MB, copying back {:.1} ms {:.1} MB; \
+                 memory: process {:.1} GB in RAM, {:.1} GB committed; PC {:.1} GB RAM free, {:.1} GB commit left",
+                self.count,
+                ms,
+                d(now.made, before.made),
+                d(now.loaded, before.loaded),
+                making_now,
+                waiting,
+                d(now.drawn, before.drawn),
+                d(now.dispatched, before.dispatched),
+                d(now.dropped, before.dropped),
+                d(now.prep_us, before.prep_us) as f64 / 1e3,
+                d(now.wait_us, before.wait_us) as f64 / 1e3,
+                d(now.copy_us, before.copy_us) as f64 / 1e3,
+                d(now.copy_bytes, before.copy_bytes) as f64 / 1e6,
+                d(now.back_us, before.back_us) as f64 / 1e3,
+                d(now.back_bytes, before.back_bytes) as f64 / 1e6,
+                ws,
+                commit,
+                free,
+                left,
+            );
+        }
+        if every > 0 {
+            let t = std::time::Instant::now();
+            if self.memory_at.is_none_or(|at| t.saturating_duration_since(at).as_secs() >= every) {
+                self.memory_at = Some(t);
+                let (ws, commit, free, left) = hitch_memory();
+                let [made, loaded, making_now, waiting] = crate::pipeline::host_counts();
+                tracing::info!(
+                    "memory: process {:.1} GB in RAM, {:.1} GB committed; PC {:.1} GB RAM free, {:.1} GB commit left; \
+                     pipelines compiled {}, loaded {}, being compiled {}, queued {}; freezes so far {}",
+                    ws, commit, free, left, made, loaded, making_now, waiting, self.count,
+                );
+            }
+        }
+    }
 }
 
 impl Meter {
@@ -11901,6 +12035,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            hitch: Hitch::default(),
         }
     }
 
@@ -11942,6 +12077,7 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            self.hitch.frame(now - before);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -12231,6 +12367,9 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            if crate::tablefill::stats() && !crate::cardzones::times() {
+                crate::tablefill::report(frames);
+            }
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -12329,7 +12468,12 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // An ultrawide output (`crate::dxgi::report_ultrawide`) is the picture's size from the
+        // first present on: the swap chain is made once, and the loading screens before the
+        // world present 3840x2160 planes, which would fix it at 16:9 (the world's 3440x1440
+        // picture squeezed into it, then pillarboxed). Those planes are drawn scaled instead.
+        let (width, height) = crate::dxgi::ultrawide()
+            .unwrap_or_else(|| over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)

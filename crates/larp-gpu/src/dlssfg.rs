@@ -844,6 +844,26 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// When the last picture was presented (even pacing, [`even_pacing`]).
+    shown_at: Option<Instant>,
+}
+
+/// `LARP_FG_PACING=even`: the pictures shown at even steps, as AMD's frame
+/// generation swap chain paces them (VIda presents through it): the
+/// title's frame time smoothed over about eight frames, not two, and each
+/// picture shown no sooner than one step after the last one shown. As made,
+/// the first generated picture goes out the moment the title presents and
+/// the title's own half a (two-frame) frame time later, so every uneven
+/// title frame is an uneven pair on the screen.
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_PACING").is_ok_and(|v| v.trim().eq_ignore_ascii_case("even"));
+        if on {
+            tracing::info!("frame generation: even pacing (frame time over ~8 frames; a picture at least one step after the last)");
+        }
+        on
+    })
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -880,6 +900,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            shown_at: None,
         })
     }
 
@@ -1006,6 +1027,7 @@ impl Presenting {
         }
         if ran {
             self.present();
+            self.shown_at = Some(Instant::now());
         }
     }
 
@@ -1388,7 +1410,7 @@ pub(crate) fn present(
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
-        p.interval = (p.interval + step) / 2;
+        p.interval = if even_pacing() { (p.interval * 7 + step) / 8 } else { (p.interval + step) / 2 };
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -1596,12 +1618,27 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
     let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    if even_pacing() {
+        // The first generated picture one step after the last picture shown (at once if that
+        // has passed), the rest at even steps after it.
+        let first = p.shown_at.map_or(now, |at| (at + step).max(now));
+        if first <= now + Duration::from_micros(500) {
+            p.show(host, Shown::Generated(0));
+        } else {
+            p.waiting.push_back((first, Shown::Generated(0)));
+        }
+        for k in 1..each {
+            p.waiting.push_back((first + step * k, Shown::Generated(k as usize)));
+        }
+        p.waiting.push_back((first + step * each, Shown::Kept));
+    } else {
+        p.show(host, Shown::Generated(0));
+        for k in 1..each {
+            p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        }
+        p.waiting.push_back((now + step * each, Shown::Kept));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true

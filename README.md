@@ -1,3 +1,10 @@
+# VIda LARP
+
+larp-amd with the VIda build's picture and pacing: no vignette, true ultrawide, even frame
+generation, and two tiers of settings (Default = the console's, Max = more ray tracing). The
+package's `Play-Default.cmd`, `Play-Max.cmd` and their `-NoFG` twins start it. What changed:
+[CHANGELOG.md](CHANGELOG.md). The original README follows.
+
 # larp (Community Enhanced Fork)
 
 A modified version of [VIctory](https://github.com/Marvisak/VIctory), a

@@ -34,6 +34,21 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// When the last frame began, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// sooner to catch up (see [`wait`]).
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+        }
+        on
+    })
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,11 +64,19 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    // `LARP_CLOCK_MS`: our clock's interval whatever the title asks, as VIda runs (the game told
+    // its console rate, 30, by `LARP_FRAME_RATE`, so it does not halve its per-frame amounts and
+    // judder at the 25-35 it reaches; the clock at 16.667 ms so no frame waits for a 33 ms tick).
+    let interval = std::env::var("LARP_CLOCK_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|ms| (4.0..=100.0).contains(ms))
+        .map_or(asked, |ms| Duration::from_secs_f64(ms / 1e3));
+    tracing::info!(?asked, ?interval, "frame interval: asked by the title, and ours");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -146,7 +169,16 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
+    let even = origin && even_pacing() && limit >= clock_interval();
+    if even {
+        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
+        // began, or at once if it is late, but never sooner. On the grid a late frame is
+        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
+        // 33 ms cap), which frame generation shows as a judder.
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+    } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
@@ -159,6 +191,14 @@ pub(crate) extern "system" fn wait(
     } else {
         std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            // The begin kept on the even schedule when on time (the sleep's few hundred
+            // microseconds over do not add up), moved to now when late.
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            let target = begun.map_or(now, |b| b + clock_interval());
+            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]

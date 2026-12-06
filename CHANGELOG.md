@@ -3,6 +3,34 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [VIda LARP 1.0] - 2026-12-06
+
+`Zelbrad/VIda-LARP`: this fork with the look and pacing of the VIda build, for AMD Radeon RX 9000.
+Two tiers from the package's launchers: Default (the console's settings) and Max (ray tracing above
+the console), each with FSR frame generation on or off.
+
+### Added
+- **No vignette, no screen gradient, no overlay** (`LARP_VIGNETTE`, `LARP_SCREEN_GRADIENT`,
+  `LARP_SCREEN_OVERLAY` = 0): the composite's and the luminance grid's programs edited before
+  translation (`postfx_strip.rs`), the replaced composite `7c649c422f6208e4` edited alike (both
+  together, or squares show in the sky), the aim and speed vignettes skipped.
+- **True ultrawide**: 3440x1440 and 2560x1080 output sizes in F10, the title's display mode table,
+  aspect and output size patched, the swap chain made at the output size; the title's legacy UI canvas
+  kept at the screen's shape (round prompts stay round).
+- **Pacing**: `LARP_CLOCK_MS` (our clock apart from the title's rate), `LARP_EVEN_PACING`,
+  `LARP_FG_PACING=even` (generated pictures at even steps).
+- **`LARP_SET_<KEY>`**: any of the title's own settings fields for a run, without writing the file
+  (Max: `REFLECTION_QUALITY`, `MIRROR_QUALITY`, `BVH_QUALITY`, `RT_DIRECTIONAL_SHADOWS` ultra,
+  `GLOBAL_ILLUMINATION_QUALITY` high); the log names the title's own values.
+- Test switches, off unless set: `LARP_TABLE_STATS=1` (descriptor table counters every 5 s),
+  `LARP_FG_FLAGS_ADD`/`LARP_FG_FLAGS_REMOVE` (FSR frame generation creation flags),
+  `LARP_FG_FIXED_CAMERA=1`; `LARP_TRACY_FINE` profiler zones inside a draw's bind.
+
+### Changed
+- The descriptor mirror's lock (`HostHeap::made`) split in 64 stripes by slot: the title's eight
+  recording threads waited on one lock for ~5 ms of each frame (summed); about 2 fps more on the
+  Default tier in the runs of 2026-12-06.
+
 ## [2026.12.05-amd-3] – 2026-12-05
 
 Same `larp.exe` as 2026.12.05-amd-2; the package changes.
