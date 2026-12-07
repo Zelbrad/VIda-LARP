@@ -1310,7 +1310,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
 /// `<file_suffix>\t<offset_hex>\t<size_dec>\t<replacement_path>`. A read of
 /// a file whose name ends with the suffix, at that offset, producing that
 /// many bytes (a plain read's source size, a compressed one's destination
-/// size), is answered with the replacement file's bytes as they are.
+/// size), is answered with the replacement file's bytes as they are. A
+/// relative replacement path is taken from the manifest's own folder, so a
+/// car's folder (manifest and files) works wherever it is unpacked.
 mod rpf_patch {
     use super::{File, HashMap, Instance, MEMORY_SOURCE, OnceLock, Request};
     use std::path::PathBuf;
@@ -1338,6 +1340,15 @@ mod rpf_patch {
         (!suffix.is_empty()).then_some(((offset, size), Entry { suffix, path }))
     }
 
+    /// `path` as read from the manifest at `manifest`: a relative one from
+    /// the manifest's folder.
+    fn resolve(manifest: &std::path::Path, path: PathBuf) -> PathBuf {
+        match manifest.parent() {
+            Some(dir) if path.is_relative() => dir.join(path),
+            _ => path,
+        }
+    }
+
     fn table() -> Option<&'static Table> {
         static TABLE: OnceLock<Option<Table>> = OnceLock::new();
         TABLE
@@ -1352,7 +1363,8 @@ mod rpf_patch {
                 };
                 let mut table = Table::new();
                 let mut entries = 0;
-                for (key, entry) in text.lines().filter_map(parse_line) {
+                for (key, mut entry) in text.lines().filter_map(parse_line) {
+                    entry.path = resolve(std::path::Path::new(&manifest), entry.path);
                     table.entry(key).or_default().push(entry);
                     entries += 1;
                 }
@@ -1409,6 +1421,14 @@ mod rpf_patch {
             assert!(super::parse_line("# comment").is_none());
             assert!(super::parse_line("").is_none());
             assert!(super::parse_line("levels.rpf\tzz\t1\tx").is_none());
+        }
+
+        #[test]
+        fn a_relative_path_is_taken_from_the_manifests_folder() {
+            use std::path::{Path, PathBuf};
+            let manifest = Path::new("C:\\cars\\r34\\patches.txt");
+            assert_eq!(super::resolve(manifest, PathBuf::from("car\\a.bin")), PathBuf::from("C:\\cars\\r34\\car\\a.bin"));
+            assert_eq!(super::resolve(manifest, PathBuf::from("D:\\x\\a.bin")), PathBuf::from("D:\\x\\a.bin"));
         }
     }
 }
