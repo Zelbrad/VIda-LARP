@@ -209,7 +209,9 @@ pub fn run(
                 crate::hud_virtual::install(image.base(), &hash, &original, res)?;
                 size
             } else {
-                (3840, 2160)
+                // VIda LARP: the legacy UI canvas at the screen's shape (5160x2160), so the
+                // interface is not stretched sideways (round prompts stay round).
+                larp_hle::settings::ui_canvas(res.0, res.1)
             };
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
@@ -287,6 +289,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // VIda LARP, after every hook of larp's (its thread arrays' move goes in before any hook):
+    // no vignette (LARP_VIGNETTE=0).
+    crate::hooks::no_vignette(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

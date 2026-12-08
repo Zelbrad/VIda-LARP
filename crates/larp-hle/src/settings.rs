@@ -241,7 +241,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
+    let Some(var) = s.env else {
+        // `LARP_SET_<KEY>` (the key in capitals, `LARP_SET_GLOBAL_ILLUMINATION_QUALITY=ultra`):
+        // any of the title's own fields without a variable of its own, by one of its values, so
+        // a launcher can set it for its runs without writing the settings file.
+        if !matches!(s.target, Target::Field { .. }) {
+            return None;
+        }
+        let text = std::env::var(format!("LARP_SET_{}", s.key.to_ascii_uppercase())).ok()?;
+        let i = parse(s, text.trim())??;
+        return Some((text.trim().to_owned(), s.choices[i].value));
+    };
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
@@ -1049,6 +1059,33 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     }
 }
 
+/// The size of the title's legacy UI layout (settings +0x63C/+0x640) for an
+/// output of `w` x `h`: 3840x2160, the size its interface is authored at,
+/// for 16:9 and narrower outputs; for a wider one (3440x1440, 2560x1080) the
+/// output's shape at the same 2160 height (5160x2160, 5120x2160), so the
+/// interface is not laid out 16:9 and stretched sideways onto the screen
+/// (round prompts drawn as wide ovals); it stays anchored to the corners.
+pub fn legacy_ui_size(w: u32, h: u32) -> (u32, u32) {
+    if h == 0 || u64::from(w) * 9 <= u64::from(h) * 16 + u64::from(h) / 4 {
+        return (3840, 2160);
+    }
+    // Even width, at most 8K (the largest the title's pool patch is sized for here).
+    let uw = (u64::from(w) * 2160 / u64::from(h)).min(7680) as u32 & !1;
+    (uw.max(3840), 2160)
+}
+
+/// The legacy UI canvas written to the settings (+0x63C/+0x640) and given to the native
+/// ultrawide output's hooks (`apps/larp` `run.rs`): at native 3440x1440 the screen's shape
+/// (`legacy_ui_size`, 5160x2160; `LARP_UI_CANVAS=4k` keeps 3840x2160), the UI memory pool
+/// being sized for it there; 3840x2160 at every other size, as the pool is.
+pub fn ui_canvas(w: u32, h: u32) -> (u32, u32) {
+    if (w, h) == (3440, 1440) && !std::env::var("LARP_UI_CANVAS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("4k")) {
+        legacy_ui_size(w, h)
+    } else {
+        (3840, 2160)
+    }
+}
+
 /// Puts an option's value into a settings block; nothing for one of the
 /// layer's own options.
 ///
@@ -1073,7 +1110,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     } else {
                         None
                     };
-                    let legacy = legacy_ui_size(active);
+                    // VIda LARP: without the virtual HUD, the canvas at the screen's shape at
+                    // 3440x1440 (`ui_canvas`, round prompts stay round), 3840x2160 elsewhere.
+                    let legacy = match active {
+                        None => ui_canvas(w, h),
+                        some => virtual_ui_size(some),
+                    };
                     write(block, 0x63C, Kind::U32, f64::from(legacy.0));
                     write(block, 0x640, Kind::U32, f64::from(legacy.1));
                 }
@@ -1117,6 +1159,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let mut own = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
             lod_want(o.written());
@@ -1132,7 +1175,12 @@ pub unsafe fn applying(block: *mut u8) {
             larp_gpu::frame::setting_rate(effective.unwrap_or(was) as u32);
         }
         match effective {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if first {
+                    own.push(format!("{} {}", o.def.key, o.number(was)));
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1164,6 +1212,8 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        // The title's own values of the rest (its console preset: what "default" is).
+        println!("settings       the title's own values: {}", own.join(", "));
     }
 }
 
@@ -1279,7 +1329,7 @@ pub unsafe fn asking(manager: usize) {
 /// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
 /// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
 /// use `(3840, 2160)` to match the patched UI memory pool.
-fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
+fn virtual_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
     active_virtual.unwrap_or((3840, 2160))
 }
 
@@ -1298,9 +1348,10 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
+        Opt, Pick, State, applying, env, file, get, lod_hold, lod_say, menu,
         parse, put, state,
     };
+    use super::virtual_ui_size;
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1326,8 +1377,8 @@ mod tests {
 
     #[test]
     fn legacy_ui_size_only_uses_active_virtual_hud() {
-        assert_eq!(legacy_ui_size(None), (3840, 2160));
-        assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
+        assert_eq!(virtual_ui_size(None), (3840, 2160));
+        assert_eq!(virtual_ui_size(Some((5160, 2160))), (5160, 2160));
     }
 
     /// The hold writes only when the title's value differs from what was

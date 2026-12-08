@@ -212,7 +212,20 @@ impl Pending {
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = (compute && !defer_compute) || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
-        let warming = self.needs_blob_only(keep_resident);
+        // `LARP_WARM_ALL=1` (VIda LARP's launchers): every listed pipeline is created at the
+        // menu, from its blob if it has one, none passed over. On an AMD card a blob is only as
+        // fast as the driver's own shader cache: missing there (a new translation, or that cache
+        // full), creating from it compiles, ~1 s, so a passed-over pipeline froze the drive that
+        // first asked for it. Made at the menu instead, the driver compiles and keeps it there
+        // (released after unless kept resident, as any warmed one).
+        static WARM_ALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            let on = std::env::var("LARP_WARM_ALL").as_deref() == Ok("1");
+            if on {
+                tracing::info!("pipelines: every listed one is created at the menu, blobs or not (LARP_WARM_ALL=1)");
+            }
+            on
+        });
+        let warming = !*WARM_ALL && self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.

@@ -312,6 +312,64 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// All-zero input for `Vignette::PackParams` (read with `vmovaps`: 16-byte
+/// aligned): intensity 0, color 0, radii clamped by the title.
+#[repr(C, align(16))]
+struct ZeroVignette([u8; 64]);
+static ZERO_VIGNETTE: ZeroVignette = ZeroVignette([0; 64]);
+static VIGNETTE_PACK: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `Vignette::PackParams(out, in)` (`+0x67E270`): `rdx` (`in`)
+/// pointed at the all-zero input, then a jump into the function as it was.
+/// Nothing else is touched (no frame of ours, every other register and the
+/// stack as the title's caller left them), as VIda's stub does.
+#[unsafe(naked)]
+extern "system" fn vignette_pack() {
+    core::arch::naked_asm!(
+        "lea rdx, [rip + {zero}]",
+        "jmp qword ptr [rip + {original}]",
+        zero = sym ZERO_VIGNETTE,
+        original = sym VIGNETTE_PACK,
+    )
+}
+
+/// No vignette (`LARP_VIGNETTE=0`), from ReVIctory/VIda's `victory-loader`
+/// `postfx.rs` (GPL-3.0): every vignette of the game (TimeCycle, script and
+/// effect layers, interface) packs its parameters through `+0x67E270`.
+pub fn no_vignette(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_VIGNETTE").map_or(true, |v| v.trim() != "0") || blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    // push rsi ; push rdi ; push rbx ; sub rsp, 60h
+    const ENTRY: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60];
+    const RVA: usize = 0x0067_E270;
+    // SAFETY: the retail build (its hash), mapped at `base`, the entry compared first; the hook
+    // has the function's signature; no title code runs yet.
+    match unsafe { larp_loader::detour(base + RVA, &ENTRY, &[], vignette_pack as *const () as usize, &VIGNETTE_PACK) } {
+        Ok(()) => {
+            tracing::info!("vignette: off (Vignette::PackParams at title+{RVA:#x})");
+            println!("vignette       off");
+        }
+        Err(e) => tracing::warn!("vignette: not taken out: {e}"),
+    }
+    // The exposure spot meter's black vignettes when aiming (`SPOTMETER_aiming`, +0x496AAF) and
+    // when moving fast (`SPOTMETER_fast`, +0x496B47): each block's `jne` becomes `jmp`, so neither
+    // applies (VIda `vi_patch.rs`, VI-Patch's "No Vignette"; the composite's own vignette goes in
+    // the shaders, `larp_gpu` `postfx_strip`).
+    const AIM: [u8; 9] = [0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27];
+    const FAST: [u8; 12] = [0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43];
+    for (rva, old, what) in [(0x0049_6AAFusize, &AIM[..], "aiming"), (0x0049_6B47, &FAST[..], "moving fast")] {
+        let mut new = old.to_vec();
+        let at = new.len() - 2;
+        new[at] = 0xEB;
+        // SAFETY: as above; the whole compared bytes are written back with one opcode changed.
+        match unsafe { larp_loader::patch(base + rva, old, &new) } {
+            Ok(()) => tracing::info!("vignette: off when {what} (title+{rva:#x})"),
+            Err(e) => tracing::warn!("vignette: the one when {what} is not taken out: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
@@ -338,6 +396,17 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
+    }
+
+    #[test]
+    fn ultrawide_ui_keeps_the_screen_shape() {
+        use larp_hle::settings::legacy_ui_size;
+        assert_eq!(legacy_ui_size(3440, 1440), (5160, 2160));
+        assert_eq!(legacy_ui_size(2560, 1080), (5120, 2160));
+        assert_eq!(legacy_ui_size(2560, 1440), (3840, 2160));
+        assert_eq!(legacy_ui_size(1920, 1200), (3840, 2160));
+        // Two 5160x2160 legacy surfaces and two 3440x1440 targets: 128 MiB.
+        assert_eq!(ui_pool_bytes_for_layout(legacy_ui_size(3440, 1440), (3440, 1440)), 0x0800_0000);
     }
 }
 

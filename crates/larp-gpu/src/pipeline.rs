@@ -412,6 +412,16 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    // The PostFX composite without vignette, dark edges or overlay (`crate::postfx_strip`),
+    // as VIda draws it: the changed container is translated and cached in its place.
+    let owned;
+    let container: &[u8] = match crate::postfx_strip::stripped(container) {
+        Some(changed) => {
+            owned = changed;
+            &owned
+        }
+        None => container,
+    };
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,

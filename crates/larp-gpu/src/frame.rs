@@ -64,13 +64,21 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    // `LARP_CLOCK_MS` (VIda): our clock's interval whatever the title asks, as VIda runs (the game told
+    // its console rate, 30, by `LARP_FRAME_RATE`, so it does not halve its per-frame amounts and
+    // judder at the 25-35 it reaches; the clock at 16.667 ms so no frame waits for a 33 ms tick).
+    let interval = std::env::var("LARP_CLOCK_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|ms| (4.0..=100.0).contains(ms))
+        .map_or(asked, |ms| Duration::from_secs_f64(ms / 1e3));
     REQUESTED_US.store(u64::try_from(interval.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
     let selected = selected_interval(interval);
-    tracing::info!(?interval, ?selected, "frame interval: requested and selected");
+    tracing::info!(?asked, ?interval, ?selected, "frame interval: asked by the title, ours, and selected");
     start_clock(selected);
     S_OK
 }
