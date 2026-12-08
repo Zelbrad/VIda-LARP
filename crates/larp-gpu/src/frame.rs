@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -79,7 +79,7 @@ pub(crate) extern "system" fn set_interval(
     REQUESTED_US.store(u64::try_from(interval.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
     let selected = selected_interval(interval);
     tracing::info!(?asked, ?interval, ?selected, "frame interval: asked by the title, ours, and selected");
-    start_clock(selected);
+    start_world(selected);
     S_OK
 }
 
@@ -108,6 +108,79 @@ fn selected_interval(interval: Duration) -> Duration {
         .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate))
 }
 
+/// The world's interval as last selected (microseconds; 0 before any), the one the clock runs at
+/// outside menus ([`menu_check`]).
+static WORLD_US: AtomicU64 = AtomicU64::new(0);
+/// Whether the clock runs at the menu interval now ([`menu_check`]).
+static IN_MENU: AtomicBool = AtomicBool::new(false);
+/// The draw count at the last frame's begin, and how many frames in a row drew few.
+static MENU_DRAWN: AtomicU64 = AtomicU64::new(0);
+static MENU_STREAK: AtomicU32 = AtomicU32::new(0);
+/// Frames in a row with few draws before the menu interval is taken (half a second at 30).
+const MENU_FRAMES: u32 = 15;
+
+/// The world's interval selected: the clock runs at it unless a menu is showing.
+fn start_world(selected: Duration) {
+    WORLD_US.store(u64::try_from(selected.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    match menu_clock() {
+        Some(menu) if IN_MENU.load(Ordering::Relaxed) => start_clock(menu),
+        _ => start_clock(selected),
+    }
+}
+
+/// `LARP_MENU_CLOCK_MS` (VIda): the clock's interval while a menu shows (the pause map, settings,
+/// the title screen, loading screens), as 16.667 for 60 a second there while the world runs at its
+/// own 30. The game moves a fixed 1/30 s of game time per frame, so the world itself must stay at
+/// 30; a menu is told apart by its draw count, not by its frame rate: a frame of the world draws
+/// thousands (3,000-11,500 measured driving), the map about 150, the title screen 11. Fewer than
+/// `LARP_MENU_DRAWS` (default 1000) for [`MENU_FRAMES`] frames in a row takes the menu interval; the
+/// first frame with more goes back to the world's at once.
+fn menu_clock() -> Option<Duration> {
+    static MS: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("LARP_MENU_CLOCK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|ms| (4.0..=100.0).contains(ms))
+            .map(|ms| Duration::from_secs_f64(ms / 1e3));
+        if let Some(ms) = ms {
+            tracing::info!(menu = ?ms, few_draws = menu_draws(), "frame interval: menus (few draws a frame) at their own interval (LARP_MENU_CLOCK_MS)");
+        }
+        ms
+    })
+}
+
+fn menu_draws() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_MENU_DRAWS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(1000)
+    })
+}
+
+/// At each frame's begin: the draws since the last one say whether a menu shows, and the
+/// clock follows (see [`menu_clock`]).
+fn menu_check() {
+    let Some(menu) = menu_clock() else { return };
+    let world = WORLD_US.load(Ordering::Relaxed);
+    if world == 0 {
+        return; // The title has set no interval yet.
+    }
+    let now = crate::draw::drawn();
+    let drawn = now.saturating_sub(MENU_DRAWN.swap(now, Ordering::Relaxed));
+    let streak = if drawn < menu_draws() {
+        MENU_STREAK.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    } else {
+        MENU_STREAK.store(0, Ordering::Relaxed);
+        0
+    };
+    let want = streak >= MENU_FRAMES;
+    if want != IN_MENU.swap(want, Ordering::Relaxed) {
+        let interval = if want { menu } else { Duration::from_micros(world) };
+        tracing::info!(menu = want, drawn, ?interval, "frame interval: {}", if want { "a menu shows (few draws), its interval" } else { "the world draws again, its interval" });
+        start_clock(interval);
+    }
+}
+
 /// The clock runs at `interval` from now, after the last tick handed out.
 fn start_clock(interval: Duration) {
     let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
@@ -130,7 +203,7 @@ pub fn setting_rate(rate: u32) {
     let selected = selected_interval(interval);
     if clock_interval() != selected {
         tracing::info!(rate, ?interval, ?selected, "frame interval: the settings' frame-rate cap changed");
-        start_clock(selected);
+        start_world(selected);
     }
 }
 
@@ -258,6 +331,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        menu_check();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
