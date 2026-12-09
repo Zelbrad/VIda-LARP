@@ -1,7 +1,47 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+Changes of VIda LARP on top of its base: [LarpCity](https://github.com/larpcity/larp) since 1.6 (before: `iceboerg00/larp-amd`,
+on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [VIda LARP 1.6] - 2026-12-09 (test)
+
+VIda LARP's changes moved onto **LarpCity v1.3.1-amd-rc.2** (`larpcity/larp` `064df784`, the commit of its
+release zip), in place of larp-amd. 1.2 to 1.5 were local test builds and were not published; what they
+found is in here. A test build: built, its unit tests pass (1,045) and its pipelines warm with no error,
+not yet played in the world.
+
+### From LarpCity (v1.2.4-amd to v1.3.1-amd-rc.2)
+- Everything of LarpCity's AMD line, among it: native ultrawide output (3440x1440, 5120x1440), F10 rows for
+  the vignette, film grain, lens flares and field of view (experimental), an experimental weather fix (off),
+  `user.ps1` / `user.env` for your own launch settings, faster first load, the alias pool's residency fix.
+- Its own `LARP_QUAD_PREWARM=1` replaces VIda's pre-warm of quad mask variants by target set.
+
+### Added
+- **`LARP_MENU_CLOCK_MS`** (and `LARP_MENU_DRAWS`, default 1000): menus at their own interval. The game moves
+  a fixed 1/30 s of game time per frame, so the world must run on a 30 Hz clock, but the pause map and the
+  menus at 30 are poor. A menu is told by its draw count (the map about 150 a frame, the title screen 11,
+  the world 3,000 to 11,500): 15 frames in a row under the limit take the menu interval, the first frame over
+  it goes back to the world's.
+- **`LARP_RPF_PATCH`**: a manifest of replacement files for reads of the game's archives (archive, offset,
+  size, file), served in place of the archive's data without touching the files on disk; relative paths
+  from the manifest's folder. Car packs (`Zelbrad/VIda-R34`) use it.
+
+### Kept from 1.0 / 1.1
+- No vignette, screen gradient or overlay (`postfx_strip.rs` and the replaced composite `7c649c422f6208e4`),
+  the aim and speed vignettes skipped; the legacy UI canvas at the screen's shape at 3440x1440 (5160x2160,
+  `LARP_UI_CANVAS=4k` for 3840x2160); `LARP_SET_<KEY>`; `LARP_CLOCK_MS`; `LARP_WARM_ALL=1`; the title's own
+  settings values and the hitch and memory lines in the log (`LARP_HITCH_MS`, `LARP_MEMORY_LOG_S`).
+
+### Changed
+- The package's launchers should run the clock at the game's own **33.333 ms** (`LARP_CLOCK_MS`): on the
+  16.667 ms clock of 1.0 / 1.1 every frame above 30 a second ran the world faster than real time (cars and
+  people too fast), which a faster base made common. Frame generation still shows 60.
+- `LARP_NO_LIVE_QUADS=0` is no longer needed: the move to LarpCity rebuilds the shader cache once anyway.
+
+### Removed
+- The 64-way split of the descriptor mirror's lock from 1.0 (LarpCity has its own opt-in,
+  `LARP_DESCRIPTOR_STRIPES`).
 
 ## [VIda LARP 1.1] - 2026-12-06
 
